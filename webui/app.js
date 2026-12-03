@@ -33,12 +33,21 @@ function element(tag, className, content) {
   return node;
 }
 function clear(node) { node.replaceChildren(); }
+let noticeTimer = null;
 function notice(message, ok = false) {
-  const node = $("notice");
+  const node = $("notice"), bar = $("notice-progress");
+  clearTimeout(noticeTimer); noticeTimer=null;
   node.hidden = !message;
-  node.textContent = message || "";
-  node.className = ok ? "notice ok" : "notice";
-  if (message) window.scrollTo({top: 0, behavior: "smooth"});
+  $("notice-message").textContent = message || "";
+  $("notice-message").setAttribute("role",ok?"status":"alert");
+  node.className = "notice gu-toast"+(ok?" ok":" error");
+  bar.hidden=!ok;
+  bar.style.animation="none";
+  if (message && ok) {
+    void bar.offsetWidth;
+    bar.style.animation="gu-toast-countdown 10s linear forwards";
+    noticeTimer=setTimeout(()=>{node.hidden=true;noticeTimer=null;},10000);
+  }
 }
 async function get(url) {
   const response = await fetch(url, {cache: "no-store"});
@@ -512,7 +521,8 @@ function renderSources(sources) {
         const permission = element("input");
         permission.type = "checkbox";
         permission.checked = !!source.upload_ready;
-        permission.title = source.upload_ready ? "关闭此来源的后续上传" : "允许此来源参与全局同步";
+        permission.disabled = !!currentStatus?.single_test_only;
+        permission.title = currentStatus?.single_test_only ? "单张试传模式：来源同步已锁定" : source.upload_ready ? "关闭此来源的后续上传" : "允许此来源参与全局同步";
         permission.addEventListener("change", async () => {
           const enabled = permission.checked;
           if (enabled && !confirm("允许此来源参与自动同步？\n相册：" + source.album_name +
@@ -527,7 +537,7 @@ function renderSources(sources) {
         });
         syncSwitch.append(permission, element("span"));
         syncControl.append(syncSwitch, element("span", "source-sync-state",
-          source.upload_ready ? "已允许" : "已暂停"));
+          currentStatus?.single_test_only ? "试传锁定" : source.upload_ready ? "已允许" : "已暂停"));
         controls.appendChild(syncControl);
       }
     }
@@ -578,6 +588,7 @@ function renderSources(sources) {
     row.appendChild(events);
 
     const album = element("details", "source-album-settings");
+    album.id="source-album-"+source.id;
     const summary = element("summary", null, "上传前设置：相册名称、画质和单张试传");
     album.appendChild(summary);
     const albumBody = element("div", "source-album-form");
@@ -599,9 +610,14 @@ function renderSources(sources) {
         albumDrafts.delete(source.id);
         notice("已保存相册名：" + input.value + "。已上传文件不重新传。", true);
         await refresh();
+        await refreshContentTasks();
+        await refreshDuplicatePlan();
       } catch (error) { notice(error.message); }
     });
     albumBody.appendChild(confirmAlbum);
+    const backToTasks=element("button","btn soft","返回内容任务预览");
+    backToTasks.type="button";backToTasks.onclick=()=>{$("content-tasks-panel").scrollIntoView({block:"start",behavior:"smooth"});refreshContentTasks({feedback:true}).catch(()=>{});};
+    albumBody.appendChild(backToTasks);
     const bindingStatus = element("small", "source-album-hint",
       source.album_key ? "已绑定云端相册 ID；后续照片会加入同一个相册。" :
       (source.api_accepted > 0 ?
@@ -661,6 +677,8 @@ function renderSources(sources) {
         notice("画质已设置为 " + (next === "original" ? "Original quality" : "Storage saver") +
           "，只影响未上传的文件。", true);
         await refresh();
+        await refreshContentTasks();
+        await refreshDuplicatePlan();
       } catch (error) {
         qualitySelect.value = source.upload_quality || "original";
         qualitySelect.disabled = false;
@@ -676,7 +694,7 @@ function renderSources(sources) {
     test.title = !source.album_confirmed ? "请先确认相册名称" :
       !currentStatus?.credentials_present ? "请先在 Mac 本机完成独立账号授权" :
       !currentStatus?.allow_real_upload ? "需以 --allow-real-upload 重启 WebUI" :
-      currentStatus?.upload_enabled ? "请先关闭批量上传开关" : "先找当前来源，已传完则从其他已确认来源选一张，绝不启动批量";
+      currentStatus?.upload_enabled ? "请先关闭批量上传开关" : currentStatus?.single_test_only ? "仅当前来源一张照片，正常账号配额，批量同步已锁定" : "先找当前来源，已传完则从其他已确认来源选一张，绝不启动批量";
     test.addEventListener("click", async () => {
       test.disabled = true;
       try {
@@ -686,7 +704,7 @@ function renderSources(sources) {
         const sourceNote = pick.fallback ?
           "当前来源没有未上传照片，已从其他来源找到一张。\n" : "";
         if (!confirm(sourceNote + "测试文件：" + pick.name + "\n目标相册：「" + pick.album +
-            "」\n试传画质：" + quality + "\n只传这一张，不开启批量上传。继续吗？")) {
+            "」\n试传画质：" + quality + (currentStatus?.single_test_only ? "\n使用正常账号存储配额" : "") + "\n只传这一张，不开启批量上传。继续吗？")) {
           test.disabled = false;
           return;
         }
@@ -932,11 +950,283 @@ function renderPagination(result) {
   $("page-next").disabled = last >= total;
 }
 
+let localContentTasks = null;
+let contentTaskPage=0;
+let taskRefreshPending=null;
+let taskLastRefreshed="";
+const contentTaskLabels={ready:"可准备",needs_plan:"待确认去重方案",album_unconfirmed:"待确认相册",quality_conflict:"画质冲突",prepared:"已准备 · 未传输",paused:"已暂停",cancelled:"已撤销",stale:"已失效 · 请重新核对"};
+async function refreshContentTasks({feedback=false}={}) {
+  if(taskRefreshPending) return taskRefreshPending;
+  const button=$("content-task-refresh"), status=$("content-task-refresh-status");
+  button.disabled=true;button.textContent="正在刷新…";button.setAttribute("aria-busy","true");
+  status.textContent="正在读取最新任务状态…";
+  taskRefreshPending=(async()=>{
+    try {
+      const data=await get("/api/content-tasks");
+      renderContentTasks(data);
+      taskLastRefreshed=new Date().toLocaleTimeString("zh-CN",{hour12:false});
+      status.textContent="最近刷新："+taskLastRefreshed+" · 已获取最新状态";
+      if(feedback)notice("任务预览已刷新 · "+data.distinct_contents+" 份独立内容",true);
+      return data;
+    } catch(e) {
+      localContentTasks=null;
+      status.textContent="刷新失败："+e.message+(taskLastRefreshed?" · 上次成功："+taskLastRefreshed:"");
+      for(const mode of Object.keys(contentTaskActions))$("content-task-"+mode).disabled=true;
+      if(feedback)notice("任务预览刷新失败："+e.message);
+      throw e;
+    } finally {button.disabled=false;button.textContent="刷新任务预览";button.removeAttribute("aria-busy");taskRefreshPending=null;}
+  })();
+  return taskRefreshPending;
+}
+function renderContentTasks(data) {
+  localContentTasks=data;
+  $("content-task-summary").textContent="本地 "+data.local_files+" 项 · 独立内容 "+data.distinct_contents+" 份 · "+data.intent_count+" 个相册意图 · "+Object.entries(data.counts).map(([k,v])=>(contentTaskLabels[k]||k)+" "+v).join(" · ");
+  const list=$("content-task-items"), wasOpen=!!list.querySelector("details")?.open;clear(list);
+  const d=element("details","duplicate-group");contentTaskPage=Math.min(contentTaskPage,Math.max(0,Math.ceil(data.items.length/50)-1));
+  d.appendChild(element("summary",null,"查看任务及相册意图（"+data.items.length+"项）"));
+  for (const item of data.items.slice(contentTaskPage*50,contentTaskPage*50+50)) {
+    const row=element("div","duplicate-member");
+    row.append(element("strong",null,"代表 #"+item.representative_id+" · "+(contentTaskLabels[item.state]||item.state)),element("small",null,humanSize(item.bytes)+" · "+item.member_count+" 个原件 · "+item.intent_count+" 个相册意图"));
+    if(item.simulation)row.appendChild(element("small",null,(item.simulation==="simulated_failed"?"模拟失败":"模拟重试通过")+" · 模拟次数 "+item.simulation_attempts));
+    row.appendChild(element("small",null,item.intents.map(x=>(x.album_name||"未命名")+"（"+(x.album_confirmed?"已确认":"待确认")+"）").join(" / ")));
+    if(item.saved_intents?.length && ["stale","cancelled"].includes(item.state))row.appendChild(element("small",null,"历史确认："+item.saved_intents.map(x=>x.album_name).join(" / ")));
+    d.appendChild(row);
+  }
+  const nav=element("div","control-actions");
+  for (const [label,delta,disabled] of [["上一页",-1,contentTaskPage===0],["下一页",1,(contentTaskPage+1)*50>=data.items.length]]) {
+    const button=element("button","btn soft",label);button.type="button";button.disabled=disabled;
+    button.onclick=()=>{contentTaskPage+=delta;refreshContentTasks().then(()=>$("content-task-items").querySelector("details").open=true).catch(e=>notice(e.message));};
+    nav.appendChild(button);
+  }
+  nav.appendChild(element("small",null,"第 "+(contentTaskPage+1)+" / "+Math.max(1,Math.ceil(data.items.length/50))+" 页"));
+  d.appendChild(nav);list.appendChild(d);d.open=wasOpen;
+  const missing=new Map(), settings=new Map();
+  for(const item of data.items)for(const x of item.intents){
+    settings.set(x.source_id,x);
+    if(!x.album_confirmed)missing.set(x.source_id,x);
+  }
+  const needsReview=!!data.counts.needs_plan;
+  const conflict=!!data.counts.quality_conflict;
+  const steps=$("content-wizard-steps");clear(steps);
+  const phase=!data.local_files?0:needsReview&&!missing.size?1:missing.size||conflict?2:data.prepare_count?3:4;
+  ["扫描","去重","相册及画质","准备任务"].forEach((label,i)=>{
+    const step=element("span","wizard-step "+(i<phase?"done":i===phase?"current":"waiting"),(i<phase?"✓":i+1)+" "+label);
+    if(i===phase)step.setAttribute("aria-current","step");
+    steps.appendChild(step);
+  });
+  for(const mode of Object.keys(contentTaskActions)){
+    const count=mode==="prepare"?data.prepare_count:contentTaskEligible(data,mode).length;
+    const b=$("content-task-"+mode);b.disabled=!count;
+    b.title=count?count+" 项":taskDisabledReasons[mode];
+    b.hidden=!count&&!mode.startsWith("simulate");
+    if(mode==="prepare")b.textContent="确认准备全部 "+count+" 项任务";
+  }
+  const guide=$("content-task-guide");clear(guide);
+  guide.hidden=false;
+  if(!data.local_files){
+    guide.appendChild(element("strong",null,"请先添加照片来源并完成扫描"));
+  }else if(missing.size||conflict){
+    guide.appendChild(element("strong",null,"确认相册及画质"));
+    guide.appendChild(element("p",null,"在这里直接保存设置。已有有效去重选择会自动继承；不会启用真实上传。"));
+    const toEdit=conflict?settings:missing;
+    for(const [id,x] of toEdit){
+      const form=element("div","wizard-source");
+      const title=element("label",null,"相册名称 · 来源 #"+id);title.htmlFor="wizard-album-"+id;
+      const input=element("input","album-name-input");input.id="wizard-album-"+id;input.value=x.album_name||"";input.maxLength=120;
+      const qlabel=element("label",null,"备份画质");qlabel.htmlFor="wizard-quality-"+id;
+      const quality=element("select","source-quality-select");quality.id="wizard-quality-"+id;
+      for(const [value,label] of [["original","原始画质（可能占用账号空间）"],["storage_saver","节省空间"]]){
+        const op=element("option",null,label);op.value=value;quality.appendChild(op);
+      }
+      quality.value=x.quality;
+      const save=element("button","btn primary","确认相册并继续");save.type="button";
+      save.onclick=async()=>{
+        save.disabled=true;save.textContent="正在保存…";
+        try{
+          const r=await post("/api/content-tasks/setup",{source_id:id,album_name:input.value.trim(),quality:quality.value,expected:{album_name:x.album_name,album_confirmed:!!x.album_confirmed,quality:x.quality}});
+          renderContentTasks(r.tasks);
+          notice("相册设置已确认，已继承 "+r.renewed_plans+" 组有效去重选择。",true);
+          await refresh();await loadDuplicateReviewGroups(duplicateReviewOffset);await refreshContentTasks();
+        }catch(e){notice(e.message);save.disabled=false;save.textContent="确认相册并继续";}
+      };
+      form.append(title,input,qlabel,quality,save);guide.appendChild(form);
+    }
+    if(conflict)guide.appendChild(element("p",null,"相同内容涉及不同画质，请统一相关来源的设置。"));
+  }else if(needsReview){
+    guide.appendChild(element("strong",null,"核对变化的重复内容"));
+    guide.appendChild(element("p",null,"存在新分组或已失效方案。请先检查代表文件选择，避免覆盖之前的人工选择。"));
+    const go=element("button","btn soft","查看重复内容分组");go.type="button";go.onclick=()=>{$("duplicate-review-panel").scrollIntoView({block:"start",behavior:"smooth"});loadDuplicateReviewGroups();};guide.appendChild(go);
+  }else if(data.prepare_count){
+    guide.appendChild(element("strong",null,"相册及去重已就绪"));
+    guide.appendChild(element("p",null,"可准备 "+data.prepare_count+" 项独立内容任务。只需确认一次，服务端自动分批；不执行上传。"));
+  }else{
+    guide.appendChild(element("strong",null,data.counts.prepared?"离线任务已准备":"暂无可准备任务"));
+    guide.appendChild(element("p",null,"已保存的任务仅用于本地准备。可在下方查看状态，或按需使用高级测试工具。"));
+  }
+  if(!missing.size&&!conflict&&settings.size){
+    const edit=element("details","wizard-settings");edit.appendChild(element("summary",null,"查看 / 修改已确认的相册及画质"));
+    for(const [id,x] of settings){
+      const btn=element("button","btn soft",(x.album_name||"来源 #"+id)+" · "+(x.quality==="original"?"原始画质":"节省空间"));
+      btn.type="button";btn.onclick=()=>{expandedAlbumSources.add(id);refresh().then(()=>{const a=$("source-album-"+id);if(a){a.open=true;a.scrollIntoView({block:"center",behavior:"smooth"});}});};edit.appendChild(btn);
+    }
+    guide.appendChild(edit);
+  }
+  $("content-task-reasons").textContent=data.counts.prepared?"已准备任务可暂停、撤销；真实上传仍关闭。":"";
+}
+
+const taskDisabledReasons={prepare:"需确认相册、画质及去重方案",pause:"需要已准备任务",resume:"需要已暂停任务",cancel:"需要已建立任务",simulate_failure:"需要至少一项已准备任务",simulate_retry:"需要至少一项模拟失败任务"};
+const contentTaskActions={prepare:"准备",pause:"暂停",resume:"恢复",cancel:"撤销",simulate_failure:"模拟失败",simulate_retry:"模拟重试"};
+function contentTaskEligible(data,mode) {
+  return data.items.filter(x=>mode==="prepare"?x.can_prepare&&["ready","cancelled","stale"].includes(x.state):mode==="simulate_failure"?x.state==="prepared"&&x.simulation!=="simulated_failed":mode==="simulate_retry"?x.state==="prepared"&&x.simulation==="simulated_failed":({pause:["prepared"],resume:["paused"],cancel:["prepared","paused","stale"]}[mode]||[]).includes(x.state)).slice(0,mode==="simulate_failure"?1:60);
+}
+let contentActionBusy=false;
+async function changeContentTasks(mode) {
+  if(contentActionBusy)return;
+  contentActionBusy=true;
+  try {
+    await refreshContentTasks();
+    if(mode==="prepare"){
+      const count=localContentTasks.prepare_count,version=localContentTasks.prepare_version;
+      if(!count)return;
+      if(!confirm("确认准备全部 "+count+" 项独立内容任务？\n后台自动分批，不会上传或修改原件。"))return;
+      const button=$("content-task-prepare");button.disabled=true;button.textContent="正在分批准备…";
+      $("content-task-reasons").textContent="后台正在准备 "+count+" 项；请勿重复提交。";
+      const r=await post("/api/content-tasks/prepare-all",{version});
+      await refreshContentTasks();
+      $("content-task-reasons").textContent="已准备 "+r.prepared+" 项，分 "+r.batches.length+" 批（"+r.batches.join(" / ")+"）；未传输。";
+      notice("已准备 "+r.prepared+" 项任务，自动分 "+r.batches.length+" 批；真实上传关闭。",true);
+      return;
+    }
+    const selected=contentTaskEligible(localContentTasks,mode);
+    if(!selected.length)return;
+    const ids=selected.map(x=>x.digest),versions=Object.fromEntries(selected.map(x=>[x.digest,x.signature]));
+    if(!confirm("确认对 "+ids.length+" 份独立内容执行"+contentTaskActions[mode]+"？\n不会启动真实上传，也不改变原文件。"))return;
+    await post("/api/content-tasks",{mode,digests:ids,versions});await refreshContentTasks();
+    notice("本地内容任务已更新；未执行云端传输。",true);
+  } catch(e){notice(e.message);await refreshContentTasks().catch(()=>{});}
+  finally{contentActionBusy=false;}
+}
+
+let duplicatePlan = null;
+async function refreshDuplicatePlan() {
+  duplicatePlan = await get("/api/duplicate-review/plan");
+  const p=duplicatePlan;
+  $("duplicate-plan-summary").textContent="待确认 "+p.pending+" 项 · 重复 "+p.groups+" 组 / "+p.extra+" 个副本 · 独立内容 "+p.unique+" 份（"+humanSize(p.unique_bytes)+"） · 理论减少 "+humanSize(p.extra_bytes)+" · 已规划 "+p.planned+" 组 · 待重新核对 "+p.stale+" 组";
+  return p;
+}
+async function changeDuplicatePlan(mode,digest=null,jobId=null) {
+  const label=mode==="smart"?"为全部当前重复组重新生成代表文件方案？":mode==="reset"?"撤销全部已保存的代表文件方案？":mode==="reset_group"?"撤销当前组的代表选择？":null;
+  if(label && !confirm(label+"\n仅修改本地计划，不删除照片或改变上传队列。"))return;
+  try {
+    duplicatePlan=await post("/api/duplicate-review/plan",{mode,digest,job_id:jobId});
+    notice("本地去重方案已更新；原文件、任务及上传许可未改变。",true);
+    await loadDuplicateReviewGroups(duplicateReviewOffset);
+    await refreshContentTasks();
+  } catch(error){notice(error.message);}
+}
+let duplicateReviewOffset=0;
+async function loadDuplicateReviewGroups(offset = 0) {
+  const target = $("duplicate-review-groups");
+  if (!target) return;
+  const samePage=offset===duplicateReviewOffset;
+  const scroll=samePage?target.scrollTop:0;
+  const opened=new Set(samePage?[...target.querySelectorAll("details[open]")].map(d=>d.dataset.digest):[]);
+  duplicateReviewOffset=offset;
+  target.setAttribute("aria-busy","true");
+  try {
+    const plan=await refreshDuplicatePlan();
+    const result = await get("/api/duplicate-review/groups?limit=30&offset=" + offset);
+    clear(target);
+    target.appendChild(element("p", "muted", "共 " + result.total + " 个重复组；不同相册的保留需求可能不同，请在各来源确认。"));
+    for (const group of result.groups) {
+      const choice=plan.details.find(x=>x.digest===group.digest);
+      const details = element("details", "duplicate-group");
+      details.dataset.digest=group.digest;
+      details.appendChild(element("summary", null, (choice?.state==="planned"?"已规划 · ":choice?.state==="stale"?"需重新确认 · ":"未规划 · ")+group.n + " 个相同文件 · " + group.source_count + " 个来源 · 单份 " + humanSize(group.bytes) + " · 重复内容数据量 " + humanSize((group.n - 1) * group.bytes)));
+      const body = element("div", "duplicate-members");
+      details.appendChild(body);
+      async function members(memberOffset=0) {
+        clear(body);
+        try {
+          const data = await get("/api/duplicate-review/members?limit=50&offset=" + memberOffset + "&digest=" + encodeURIComponent(group.digest));
+          if(choice) {
+            body.appendChild(element("p","muted","保留相册意图："+choice.intents.map(x=>(x.album_name||"未命名")+"（"+(x.album_confirmed?"已确认":"待确认")+"，"+(x.quality==="original"?"原始画质":"节省空间")+"）").join(" / ")));
+          }
+          for (const item of data.members) {
+            const row = element("div", "duplicate-member");
+            row.append(element("strong", null, item.name), element("small", null, item.path), element("small", null, "来源 #" + item.source_id + " · 相册 " + (item.album_name || "尚未命名")));
+            const selected=choice?.representative_id===item.id;
+            if(selected)row.appendChild(element("strong",null,"已选代表文件"));
+            else {
+              const pick=element("button","btn soft",choice?.recommended_id===item.id?"采用推荐代表":"设为代表文件");
+              pick.type="button";pick.onclick=()=>changeDuplicatePlan("manual",group.digest,item.id);row.appendChild(pick);
+              if(choice?.representative_id)row.appendChild(element("small",null,"重复副本 · 原件保留"));
+            }
+            body.appendChild(row);
+          }
+          if(choice?.state==="planned") {const undo=element("button","btn soft","撤销本组选择");undo.type="button";undo.onclick=()=>changeDuplicatePlan("reset_group",group.digest);body.appendChild(undo);}
+          if (memberOffset > 0) { const b=element("button","btn soft","上一页"); b.onclick=()=>members(Math.max(0,memberOffset-data.limit)); body.appendChild(b); }
+          if (memberOffset+data.members.length<data.total) { const b=element("button","btn soft","下一页"); b.onclick=()=>members(memberOffset+data.limit); body.appendChild(b); }
+        } catch (err) { body.appendChild(element("p", "muted", err.message)); }
+      }
+      details.addEventListener("toggle", () => { if (details.open) members(); });
+      target.appendChild(details);
+      if(opened.has(group.digest))details.open=true;
+    }
+    if (offset>0) {const b=element("button","btn soft","上一页");b.onclick=()=>loadDuplicateReviewGroups(Math.max(0,offset-result.limit));target.appendChild(b);}
+    if (offset+result.groups.length<result.total) {const b=element("button","btn soft","下一页");b.onclick=()=>loadDuplicateReviewGroups(offset+result.limit);target.appendChild(b);}
+    target.scrollTop=scroll;
+  } catch (err) { clear(target); target.appendChild(element("p", "muted", err.message)); }
+  finally{target.removeAttribute("aria-busy");}
+}
+
+let activeScanSession = null;
+let scanDeadline = null;
+function renderScanSession(session) {
+  activeScanSession = session;
+  const panel = $("scan-session-panel"), dialog = $("scan-budget-dialog");
+  if (!session) { panel.hidden = true; if(dialog.open)dialog.close(); return; }
+  panel.hidden = false;
+  const labels = {running:"扫描中",confirm:"等待确认",paused:"已暂停",complete:"完整性检查通过",incomplete:"未完整完成"};
+  $("scan-session-summary").textContent = labels[session.state] || session.state;
+  $("scan-session-data").textContent = "已发现 " + session.discovered + " 项 · 已处理 " + session.processed + " 项 · " + session.batch_count + " 批 · 媒体逻辑容量 " + humanSize(session.logical_bytes) + " · 实际读取 " + humanSize(session.read_bytes);
+  const list = $("scan-session-batches"); const wasOpen=list.querySelector("details")?.open || false; clear(list);
+  if (session.error) list.appendChild(element("p","muted",session.error));
+  if (session.state==="paused") {
+    const b=element("button","btn primary","恢复分批扫描");
+    b.onclick=()=>scanDecision("continue");list.appendChild(b);
+  }
+  const details=element("details","duplicate-group");
+  details.open=wasOpen;
+  details.appendChild(element("summary",null,"查看批次明细（共 "+session.batch_count+" 批）"));
+  for (const b of session.batches) details.appendChild(element("p","muted","来源 #"+b.source_id+" · 第 "+b.n+" 批 · "+b.items+" 项 · 读取 "+humanSize(b.read_bytes)+" · "+Number(b.elapsed).toFixed(1)+" 秒"));
+  list.appendChild(details);
+  if (session.state==="confirm") {
+    scanDeadline=performance.now()+session.seconds*1000;
+    $("scan-budget-message").textContent="已发现 "+session.discovered+" 项。将使用资源受控的小批次继续扫描；此确认不会授权上传。";
+    updateScanCountdown();
+    if(!dialog.open)dialog.showModal();
+  } else {
+    scanDeadline=null;
+    if(dialog.open)dialog.close();
+  }
+}
+function updateScanCountdown() {
+  if(scanDeadline!==null) $("scan-budget-countdown").textContent="剩余 "+Math.max(0,Math.ceil((scanDeadline-performance.now())/1000))+" 秒后自动继续";
+}
+async function scanDecision(choice) {
+  const session=activeScanSession;
+  if(!session)return;
+  try {const data=await post("/api/scan/decision",{session_id:session.id,choice});renderScanSession(data.scan_session);}
+  catch(error){notice(error.message);}
+  refresh();
+}
 async function refresh() {
   try {
     const status = await get("/api/status" + (showHiddenRecords ? "?include_hidden=1" : ""));
     csrf = status.csrf;
     currentStatus = status;
+    renderScanSession(status.scan_session);
     renderCounts(status.counts);
     if (status.upload_progress) renderUploadProgress(status.upload_progress);
     renderSources(status.sources);
@@ -958,13 +1248,16 @@ async function refresh() {
       renderPagination(tasks);
     }
     $("sync-switch").checked = !!status.auto_sync_enabled;
+    $("sync-switch").disabled = !!status.single_test_only;
     $("stop-all-btn").disabled = !status.auto_sync_enabled;
     $("credential-state").textContent = status.credentials_present
       ? "存在本机凭据（有效性未验证）" : "尚未配置独立账号";
     $("engine-state").textContent = status.upload_engine === "owned"
       ? (status.owned_build_verified ? "自行编译 · SHA 校验通过" : "自行编译 · 尚未通过构建验证")
       : "第三方发行版 · 固定 SHA-256";
-    $("upload-reason").textContent = status.auto_sync_enabled
+    $("upload-reason").textContent = status.single_test_only
+      ? (status.credentials_present ? "单张试传模式：按正常账号配额，批量同步已锁定；请到来源的上传前设置进行试传。" : "单张试传模式：批量同步已锁定，等待本机账号配置。")
+      : status.auto_sync_enabled
       ? "正在运行：只处理下方“此来源同步”已允许的目录。新添加的目录仍需确认相册。"
       : (status.allow_real_upload && status.credentials_present
         ? "已暂停：不会开始新文件；已接收和待上传记录全部保留。"
@@ -1091,6 +1384,13 @@ async function addSource() {
 
 document.addEventListener("DOMContentLoaded", () => {
   $("add-btn").addEventListener("click", openDialog);
+  $("notice-dismiss").onclick=()=>notice("");
+  $("content-task-refresh").onclick=()=>refreshContentTasks({feedback:true}).catch(()=>{});
+  for(const mode of Object.keys(contentTaskActions))$("content-task-"+mode).onclick=()=>changeContentTasks(mode);
+  refreshContentTasks().catch(e=>{$("content-task-summary").textContent=e.message;});
+  $("duplicate-plan-smart").onclick=()=>changeDuplicatePlan("smart");
+  $("duplicate-plan-reset").onclick=()=>changeDuplicatePlan("reset");
+  refreshDuplicatePlan().catch(e=>{$("duplicate-plan-summary").textContent=e.message;});
   $("show-hidden-btn").addEventListener("click", () => {
     showHiddenRecords = !showHiddenRecords;
     pageOffset = 0;
@@ -1124,6 +1424,7 @@ document.addEventListener("DOMContentLoaded", () => {
   $("storage-network").addEventListener("click", () => selectStorage("network"));
   $("refresh-volumes").addEventListener("click", refreshVolumes);
   $("connect-share-btn").addEventListener("click", connectShare);
+  $("duplicate-review-load").addEventListener("click", () => loadDuplicateReviewGroups());
   $("scan-btn").addEventListener("click", () => {
     reviewCache.clear();
     action("/api/scan", {}, "已请求扫描所有来源；扫描只建立索引，不会自动上传。");
@@ -1163,6 +1464,10 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   refresh();
   refreshProgress();
+  $("scan-budget-continue").onclick=()=>scanDecision("continue");
+  $("scan-budget-pause").onclick=()=>scanDecision("pause");
+  $("scan-budget-dialog").addEventListener("cancel",e=>{e.preventDefault();scanDecision("pause");});
+  setInterval(updateScanCountdown, 250);
   setInterval(refresh, 4000);
   setInterval(refreshProgress, 1000);
 });

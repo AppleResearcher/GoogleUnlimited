@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from engine.verify_local_build import verify as verify_owned_engine
+from webui import scan_runtime, source_identity, duplicate_plan, content_tasks
 STATIC = Path(__file__).resolve().parent
 DEFAULT_STATE = STATIC / "state"
 MEDIA = frozenset(("jpg jpeg png heic heif webp gif bmp tiff tif avif dng raw cr2 cr3 nef arw orf rw2 pef srw raf mp4 mov mkv avi m4v 3gp 3g2 wmv webm mpg mpeg mts m2ts ts flv vob").split())
@@ -53,7 +54,7 @@ class Store:
     """Independent database, directory configuration and uploader worker."""
 
     def __init__(self, state_dir=None, *, allow_upload=False, cli=None,
-                 engine="release", worker=True):
+                 engine="release", worker=True, single_test_only=False):
         if engine not in ("release", "owned"):
             raise UserError("上传引擎必须为 release 或 owned")
         self.state_dir = Path(state_dir or DEFAULT_STATE).expanduser().resolve()
@@ -66,6 +67,10 @@ class Store:
             ROOT / "engine/bin/gotohp-cli-owned-arm64" if engine == "owned"
             else ROOT / "gotohp-cli-macos-universal"))
         self.allow_upload = allow_upload
+        self.single_test_only = bool(single_test_only)
+        self.single_test_lock = threading.Lock()
+        if self.single_test_only and self.engine != "owned":
+            raise UserError("单张试传模式必须使用自行编译的引擎")
         self.upload_enabled = False
         self.monitor_enabled = False
         self.auto_sync_requested = False
@@ -85,12 +90,21 @@ class Store:
         self.live_progress = None
         self.stop_event = threading.Event()
         self.wake_event = threading.Event()
+        self._scan_local = threading.local()
+        self._scan_media = MEDIA
+        self._scan_min_size = MIN_SIZE
+        self._scan_now = now
         self._initialize()
+        scan_runtime.initialize(self)
+        with self.connection() as con:
+            source_identity.initialize(con)
+            duplicate_plan.initialize(con)
+            content_tasks.initialize(con)
         # Only restore an explicitly enabled, locally authorized sync policy.
         # A user stop remains stopped across service restart and disk remount.
         with self.connection() as con:
             setting = con.execute("SELECT value FROM settings WHERE key='auto_sync'").fetchone()
-            self.auto_sync_requested = bool(setting and setting["value"] == "1")
+            self.auto_sync_requested = bool(setting and setting["value"] == "1") and not self.single_test_only
         if self.auto_sync_requested and worker:
             try:
                 self._ensure_upload_ready()
@@ -108,9 +122,18 @@ class Store:
         if worker:
             self.thread = threading.Thread(target=self._worker_loop, daemon=True, name="gu-webui-worker")
             self.thread.start()
+            with self.connection() as con:
+                pending_scan = scan_runtime.active_id(con)
+                resume_scan = pending_scan and con.execute("SELECT state FROM scan_session WHERE id=?", (pending_scan,)).fetchone()[0] != "paused"
+            if resume_scan:
+                self.resume_scan_worker()
 
     @contextmanager
     def connection(self):
+        borrowed = getattr(self._scan_local, "conn", None)
+        if borrowed is not None:
+            yield borrowed
+            return
         with self.lock:
             conn = sqlite3.connect(str(self.db), timeout=10)
             conn.row_factory = sqlite3.Row
@@ -407,12 +430,23 @@ class Store:
         except OSError:
             return False
 
-    @staticmethod
-    def _digest(file):
+    def _digest(self, file):
         hasher = hashlib.sha256()
-        with file.open("rb") as stream:
+        scanning = getattr(self._scan_local, "conn", None) is not None
+        if scanning:
+            fd = os.open(file, os.O_RDONLY | getattr(os,"O_NOFOLLOW",0) | getattr(os,"O_NONBLOCK",0))
+            stream = os.fdopen(fd,"rb")
+        else:
+            stream = file.open("rb")
+        with stream:
+            if scanning:
+                import stat
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise OSError("scan source is not a regular file")
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 hasher.update(chunk)
+                if getattr(self._scan_local, "conn", None) is not None:
+                    self._scan_local.read_bytes += len(chunk)
         return hasher.hexdigest()
 
     def browse(self, raw=None):
@@ -607,6 +641,88 @@ class Store:
             rows = con.execute(query, params)
             return [dict(row) for row in rows]
 
+    def confirm_content_setup(self,source_id,title,quality,expected):
+        """Atomic offline confirmation, preserving valid exact-content choices."""
+        if self.allow_upload or self.upload_enabled or self.scan_running:
+            raise UserError("请先停止扫描和上传")
+        if (not isinstance(title,str) or not 1<=len(title.strip())<=120 or title!=title.strip()
+                or any(ord(c)<32 or ord(c)==127 for c in title)):
+            raise UserError("相册名称必须为 1–120 个非控制字符，不能有首尾空格")
+        if quality not in ("original","storage_saver"):raise UserError("无效画质")
+        with self.connection() as con:
+            source=con.execute("SELECT * FROM sources WHERE id=?",(int(source_id),)).fetchone()
+            if not source or source["archived"] or source["ui_visibility"]!="visible":
+                raise UserError("请先恢复并显示来源")
+            if not con.execute("SELECT 1 FROM jobs WHERE source_id=? AND status='pending_review' AND file_available=1 LIMIT 1",(int(source_id),)).fetchone():
+                raise UserError("来源没有待确认文件，请重新扫描或刷新")
+            actual={"album_name":source["album_name"],"album_confirmed":bool(source["album_confirmed"]),"quality":source["upload_quality"]}
+            if expected!=actual:raise UserError("相册设置已变化，请刷新后重试")
+            if source["album_key"] and source["album_name"]!=title:
+                raise UserError("已绑定云端相册 ID，不能直接更名")
+            if con.execute("SELECT 1 FROM jobs WHERE source_id=? AND status='uploading' LIMIT 1",(int(source_id),)).fetchone():
+                raise UserError("来源有进行中的上传")
+            captured=duplicate_plan.capture_valid_choices(con,int(source_id))
+            if actual!={"album_name":title,"album_confirmed":True,"quality":quality}:
+                con.execute("UPDATE sources SET album_name=?,album_confirmed=1,album_confirmed_at=?,upload_quality=? WHERE id=?",
+                            (title,now(),quality,int(source_id)))
+                self._event(con,int(source_id),"album_confirmed","用户确认相册名："+title)
+                if actual["quality"]!=quality:self._event(con,int(source_id),"upload_quality","后续上传画质："+quality)
+            renewed=duplicate_plan.renew_valid_choices(con,captured,int(source_id))
+            return {"renewed_plans":renewed,"plan":duplicate_plan.summary(con),"tasks":content_tasks.summary(con)}
+
+    def prepare_all_content(self,version):
+        if self.allow_upload or self.upload_enabled or self.scan_running:
+            raise UserError("仅允许在离线上传关闭且扫描停止时准备任务")
+        with self.connection() as con:
+            return content_tasks.prepare_all(con,UserError,version)
+
+    def content_task_summary(self):
+        with self.connection() as con:
+            return content_tasks.summary(con)
+
+    def apply_content_tasks(self,mode,digests,versions):
+        if self.allow_upload or self.upload_enabled or self.scan_running:
+            raise UserError("本地任务试验仅允许在离线上传关闭且扫描停止时操作")
+        with self.connection() as con:
+            return content_tasks.apply(con,mode,UserError,digests,versions)
+
+    def duplicate_plan_summary(self):
+        with self.connection() as con:
+            return duplicate_plan.summary(con)
+
+    def apply_duplicate_plan(self,mode,digest=None,job_id=None):
+        # Independent planning layer; cannot grant any sync or upload permission.
+        if self.upload_enabled or self.scan_running:
+            raise UserError("请在扫描及上传停止后处理重复方案")
+        with self.connection() as con:
+            return duplicate_plan.apply(con,mode,UserError,digest,job_id)
+
+    def duplicate_review_groups(self, limit=30, offset=0):
+        """Read-only exact-content groups across visible, active review sources."""
+        limit = max(1, min(100, int(limit)))
+        offset = max(0, int(offset))
+        scope = """FROM jobs j JOIN sources s ON j.source_id=s.id
+                   WHERE j.status='pending_review' AND j.file_available=1
+                   AND s.archived=0 AND s.ui_visibility='visible' AND length(j.digest)=64"""
+        grouped = "SELECT j.digest, COUNT(*) AS n, MIN(j.bytes) AS bytes, COUNT(DISTINCT j.source_id) AS source_count " + scope + " GROUP BY j.digest HAVING COUNT(*)>1"
+        with self.connection() as con:
+            total = con.execute("SELECT COUNT(*) FROM (" + grouped + ")").fetchone()[0]
+            rows = con.execute(grouped + " ORDER BY n DESC,j.digest LIMIT ? OFFSET ?", (limit, offset))
+            return {"groups": [dict(r) for r in rows], "total":total, "limit":limit, "offset":offset}
+
+    def duplicate_review_members(self, digest, limit=50, offset=0):
+        if not isinstance(digest,str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise UserError("无效的内容指纹")
+        limit = max(1, min(100, int(limit)))
+        offset = max(0, int(offset))
+        scope = """FROM jobs j JOIN sources s ON j.source_id=s.id
+                   WHERE j.digest=? AND j.status='pending_review' AND j.file_available=1
+                   AND s.archived=0 AND s.ui_visibility='visible'"""
+        with self.connection() as con:
+            total = con.execute("SELECT COUNT(*) " + scope,(digest,)).fetchone()[0]
+            rows = con.execute("SELECT j.id,j.name,j.path,j.bytes,j.source_id,s.album_name " + scope + " ORDER BY j.source_id,j.id LIMIT ? OFFSET ?",(digest,limit,offset))
+            return {"members":[dict(r) for r in rows],"total":total,"limit":limit,"offset":offset}
+
     def folders(self, source_id):
         with self.connection() as con:
             return [dict(row) for row in con.execute("""SELECT * FROM folder_index
@@ -637,8 +753,10 @@ class Store:
                 "auto_sync_enabled": self.monitor_enabled and self.upload_enabled,
                 "auto_sync_requested": self.auto_sync_requested,
                 "allow_real_upload": self.allow_upload, "credentials_present": credentials_present,
+                "single_test_only": self.single_test_only, "normal_quota": self.single_test_only,
                 "cli_present": cli_present, "upload_engine": self.engine,
                 "owned_build_verified": owned_verified,
+                "scan_session": scan_runtime.snapshot(self),
                 "scan_running": self.scan_running,
                 "last_scan": self.last_scan, "last_scan_error": self.last_scan_error,
                 "last_scan_report": self.last_scan_report,
@@ -661,7 +779,9 @@ class Store:
         network_matches = [v for v in self._mounted_volumes()
                            if contained(Path(path), Path(v["path"]))]
         matched = max(network_matches, key=lambda v: len(v["path"])) if network_matches else None
+        identity = None if matched else source_identity.volume_identity(path)
         with self.connection() as con:
+            source_identity.register(con, path, identity, UserError)
             prior = con.execute("SELECT id,archived,ui_visibility FROM sources WHERE path=?",
                                 (path,)).fetchone()
             con.execute("""INSERT INTO sources
@@ -674,6 +794,7 @@ class Store:
                         (path, kind, now(), "network" if matched else "local",
                          matched["path"] if matched else "", now()))
             source = con.execute("SELECT id FROM sources WHERE path=?", (path,)).fetchone()
+            source_identity.remember(con, source["id"], identity)
             con.execute("""UPDATE sources SET album_name=? WHERE id=? AND album_name=''""",
                         (Path(path).name, source["id"]))
             if prior:
@@ -863,114 +984,34 @@ class Store:
                             [(source_id, folder, *values, now()) for folder, values in totals.items()])
 
     def scan(self, source_id=None, source_ids=None):
-        """Explicitly scan selected sources; discovered new/changed media needs approval."""
-        self.scan_lock.acquire()
-        self.scan_running = True
-        self.last_scan_error = None
-        report = {"new": 0, "changed": 0, "existing": 0, "duplicate": 0,
-                  "unavailable": 0, "unstable": 0, "missing": 0, "scanned_entries": 0,
-                  "source_ids": []}
-        try:
-            seen = 0
-            mounted = {v["path"] for v in self._mounted_volumes()}
-            selected = set(int(x) for x in (source_ids or []))
-            if source_id is not None:
-                selected.add(int(source_id))
-            sources = [s for s in self.sources() if not s["archived"] and
-                       (not selected or s["id"] in selected)]
-            for source in sources:
-                path = Path(source["path"])
-                sid = source["id"]
-                report["source_ids"].append(sid)
-                self.scanning_sources.add(sid)
-                remote_offline = (source["location_kind"] == "network" and
-                                  source["mount_root"] not in mounted)
-                if remote_offline or not path.exists():
-                    self.last_scan_error = "部分来源暂不可用（网络共享或外置磁盘已断开），保留历史任务"
-                    with self.connection() as con:
-                        con.execute("""UPDATE sources SET availability='offline',last_checked_at=?
-                                       WHERE id=?""", (now(), sid))
-                        con.execute("UPDATE jobs SET file_available=0 WHERE source_id=?", (sid,))
-                    report["unavailable"] += 1
-                    self._rebuild_folder_index(sid)
-                    self.scanning_sources.discard(sid)
-                    continue
-                token = secrets.token_hex(12)
-                complete = True
-
-                def record_error(_error):
-                    nonlocal complete
-                    complete = False
-
-                def record_file(file):
-                    result = self._add_job(sid, file, token)
-                    report["scanned_entries"] += 1
-                    if result in ("new", "changed", "existing", "duplicate", "unavailable", "unstable"):
-                        report[result] += 1
-
-                if source["kind"] == "file":
-                    record_file(path)
-                    seen += 1
-                else:
-                    for root, dirs, files in os.walk(path, followlinks=False, onerror=record_error):
-                        dirs[:] = [d for d in dirs if not d.startswith(".")
-                                   and not (Path(root) / d).is_symlink()
-                                   and not d.endswith((".app", ".photoslibrary"))]
-                        for name in files:
-                            if name.startswith("."):
-                                continue
-                            file = Path(root) / name
-                            if file.suffix.lstrip(".").lower() in MEDIA:
-                                record_file(file)
-                            seen += 1
-                            if seen >= MAX_SCAN_FILES:
-                                complete = False
-                                self.last_scan_error = f"扫描上限 {MAX_SCAN_FILES} 项，请缩小监控范围"
-                                break
-                        if seen >= MAX_SCAN_FILES:
-                            break
-                if source["location_kind"] == "network" and source["mount_root"] not in {
-                        v["path"] for v in self._mounted_volumes()}:
-                    complete = False
+        with self.scan_lock:
+            self.scan_running = True
+            try:
+                report = scan_runtime.run(self, source_id, source_ids)
+                self.last_scan_report = report
+                self.last_scan = report.get("finished_at")
+                self.last_scan_error = report.get("error")
+                return report
+            except Exception as exc:
+                self.last_scan_error = "扫描中断：" + type(exc).__name__
                 with self.connection() as con:
-                    con.execute("""UPDATE sources SET availability=?,last_checked_at=? WHERE id=?""",
-                                ("online" if complete else "interrupted", now(), sid))
-                    if complete:
-                        con.execute("""UPDATE jobs SET file_available=0 WHERE source_id=?
-                                       AND last_scan_token!=? AND status!='uploading'""", (sid, token))
-                if not complete and not self.last_scan_error:
-                    self.last_scan_error = "来源扫描中断，已保留此前索引记录"
-                self._rebuild_folder_index(sid)
-                self.scanning_sources.discard(sid)
-                if seen >= MAX_SCAN_FILES:
-                    break
-            with self.connection() as con:
-                for sid in report["source_ids"]:
-                    pending = con.execute("""SELECT COUNT(*) n,COALESCE(SUM(bytes),0) b
-                                             FROM jobs WHERE source_id=? AND status='pending_review'""",
-                                          (sid,)).fetchone()
-                    missing = con.execute("""SELECT COUNT(*) n FROM jobs
-                                             WHERE source_id=? AND file_available=0""",
-                                          (sid,)).fetchone()
-                    report.setdefault("pending_count", 0)
-                    report.setdefault("pending_bytes", 0)
-                    report["pending_count"] += pending["n"]
-                    report["pending_bytes"] += pending["b"]
-                    report["missing"] += missing["n"]
-            self.last_scan = now()
-            report["finished_at"] = self.last_scan
-            report["error"] = self.last_scan_error
-            self.last_scan_report = report
-            return report
-        except Exception as exc:
-            self.last_scan_error = "扫描错误：" + type(exc).__name__
-            report["error"] = self.last_scan_error
-            self.last_scan_report = report
-            return report
-        finally:
-            self.scanning_sources.clear()
-            self.scan_running = False
-            self.scan_lock.release()
+                    session = scan_runtime.active_id(con)
+                    if session:
+                        con.execute("UPDATE scan_session SET state='incomplete',finished=?,error=? WHERE id=?", (now(),self.last_scan_error,session))
+                        con.execute("UPDATE scan_target SET state='incomplete',error=? WHERE session=? AND state NOT IN ('complete','offline','incomplete')", (self.last_scan_error,session))
+                self.last_scan_report = {"error": self.last_scan_error, "integrity": "incomplete"}
+                return self.last_scan_report
+            finally:
+                self.scanning_sources.clear()
+                self.scan_running = False
+
+    def resume_scan_worker(self):
+        with self.scan_request_lock:
+            if self.stop_event.is_set() or self.scan_thread_running:
+                return
+            self.scan_thread_running = True
+            self.scan_thread = threading.Thread(target=self._scan_runner,daemon=True,name="gu-scan")
+            self.scan_thread.start()
 
     def request_scan(self, source_id=None):
         with self.scan_request_lock:
@@ -991,10 +1032,18 @@ class Store:
     def _scan_runner(self):
         while not self.stop_event.is_set():
             with self.scan_request_lock:
-                if not self.scan_pending and not self.scan_pending_source_ids:
+                with self.connection() as con:
+                    active = scan_runtime.active_id(con)
+                    state = con.execute("SELECT state FROM scan_session WHERE id=?",(active,)).fetchone()[0] if active else None
+                if state == "paused":
                     self.scan_thread_running = False
                     return
-                if self.scan_pending:
+                if active:
+                    source_ids = None
+                elif not self.scan_pending and not self.scan_pending_source_ids:
+                    self.scan_thread_running = False
+                    return
+                elif self.scan_pending:
                     source_ids = None
                     self.scan_pending = False
                     self.scan_pending_source_ids.clear()
@@ -1013,6 +1062,8 @@ class Store:
     def set_auto_sync(self, enabled):
         """Global start/stop; only explicitly approved sources may upload."""
         enabled = bool(enabled)
+        if enabled and self.single_test_only:
+            raise UserError("当前仅允许正常配额单张试传，批量同步已锁定")
         if enabled:
             self._ensure_upload_ready()
         with self.connection() as con:
@@ -1027,6 +1078,8 @@ class Store:
 
     def set_source_upload(self, source_id, enabled):
         """Explicit, persistent upload permission for one source only."""
+        if enabled and self.single_test_only:
+            raise UserError("当前仅允许单张试传，来源批量上传已锁定")
         with self.connection() as con:
             source = con.execute("""SELECT id,enabled,archived,ui_visibility,
                                    album_confirmed,album_name,album_key
@@ -1101,6 +1154,8 @@ class Store:
                 and self.credentials.stat().st_mode & 0o077 == 0)
 
     def set_upload(self, enabled):
+        if enabled and self.single_test_only:
+            raise UserError("当前仅允许单张试传，批量上传已锁定")
         if enabled:
             self._ensure_upload_ready()
         self.upload_enabled = bool(enabled)
@@ -1319,6 +1374,8 @@ class Store:
         timeout = min(21600, max(600, job["bytes"] // 51200))
         cmd = [str(self.cli), "--config", str(self.credentials), "upload",
                "--no-tui", "--json-progress"]
+        if self.single_test_only:
+            cmd.append("--use-quota")
         if effective_quality == "storage_saver":
             cmd.append("--saver")
         cmd.extend(["--album", source["album_key"] or source["album_name"], str(path)])
@@ -1383,6 +1440,8 @@ class Store:
 
     def run_one(self, *, source_id=None, image_only=False, manual=False,
                 job_id=None, quality_override=None):
+        if self.single_test_only and not (manual and image_only and job_id is not None):
+            return False
         if not ((manual or self.upload_enabled) and self._auth_ready()):
             return False
         # Refuse a replaced executable and stop the bulk worker safely.
@@ -1465,7 +1524,7 @@ class Store:
             raise UserError("请先确认相册名称，再进行单张测试")
         candidate = self._next_job(source_id=source_id,image_only=True,allow_unready=True,
                                    allow_pending_review=True)
-        if candidate is None:
+        if candidate is None and not self.single_test_only:
             candidate = self._next_job(image_only=True,allow_unready=True,
                                        allow_pending_review=True)
         if candidate is None:
@@ -1482,6 +1541,17 @@ class Store:
                 "fallback":owner["id"] != selected["id"]}
 
     def test_one_image(self, source_id, expected_job_id=None):
+        """Serialize local one-photo approval; never enable the bulk worker."""
+        if self.single_test_only and expected_job_id is None:
+            raise UserError("请先预览并明确确认该张照片")
+        if not self.single_test_lock.acquire(blocking=False):
+            raise UserError("已有单张试传正在处理，请勿重复提交")
+        try:
+            return self._test_one_image(source_id, expected_job_id)
+        finally:
+            self.single_test_lock.release()
+
+    def _test_one_image(self, source_id, expected_job_id=None):
         """Explicit one-photo upload; the global bulk-upload switch remains OFF."""
         if self.upload_enabled:
             raise UserError("请先关闭批量上传开关，再测试单张图片")
@@ -1504,7 +1574,7 @@ class Store:
 
     def _worker_loop(self):
         while not self.stop_event.is_set():
-            if self.upload_enabled and self._auth_ready():
+            if not self.single_test_only and self.upload_enabled and self._auth_ready():
                 if self.run_one():
                     continue
             self.wake_event.wait(timeout=2)
@@ -1593,6 +1663,20 @@ def make_handler(store):
                         "limit": limit,"offset": offset})
                 except (ValueError, TypeError):
                     return self._json(400, {"error": "无效的查询参数"})
+            if uri.path == "/api/content-tasks":
+                return self._json(200, store.content_task_summary())
+            if uri.path == "/api/duplicate-review/plan":
+                return self._json(200, store.duplicate_plan_summary())
+            if uri.path in ("/api/duplicate-review/groups", "/api/duplicate-review/members"):
+                try:
+                    q = parse_qs(uri.query)
+                    limit = int(q.get("limit", [30])[0])
+                    offset = int(q.get("offset", [0])[0])
+                    result = (store.duplicate_review_groups(limit, offset) if uri.path.endswith("/groups")
+                              else store.duplicate_review_members(q.get("digest", [""])[0], limit, offset))
+                    return self._json(200, result)
+                except (UserError, ValueError, TypeError, OverflowError):
+                    return self._json(400, {"error":"无效的重复分组查询"})
             if uri.path == "/api/folders":
                 try:
                     q = parse_qs(uri.query)
@@ -1665,6 +1749,16 @@ def make_handler(store):
                         raise UserError("请先恢复并显示此来源")
                     store.request_scan(source_id)
                     result = {"scan_queued": True, "source_id": source_id}
+                elif uri == "/api/content-tasks/setup":
+                    result=store.confirm_content_setup(payload.get("source_id"),payload.get("album_name"),payload.get("quality"),payload.get("expected"))
+                elif uri == "/api/content-tasks/prepare-all":
+                    result=store.prepare_all_content(payload.get("version"))
+                elif uri == "/api/content-tasks":
+                    result = store.apply_content_tasks(payload.get("mode"),payload.get("digests"),payload.get("versions"))
+                elif uri == "/api/duplicate-review/plan":
+                    result = store.apply_duplicate_plan(payload.get("mode"),payload.get("digest"),payload.get("job_id"))
+                elif uri == "/api/scan/decision":
+                    result = {"scan_session": scan_runtime.decide(store, payload["session_id"], payload["choice"])}
                 elif uri == "/api/source/scan/confirm":
                     result = {"confirmation": store.confirm_scan(
                         int(payload["id"]), payload.get("job_ids"))}
@@ -1719,9 +1813,11 @@ def main():
                         help="Select verified release CLI or self-compiled local CLI")
     parser.add_argument("--allow-real-upload", action="store_true",
                         help="Enable manual upload switch after independent Google credentials setup")
+    parser.add_argument("--single-test-only", action="store_true",
+                        help="Only explicit one-photo tests, normal account storage quota, no bulk sync")
     args = parser.parse_args()
     store = Store(args.state_dir, allow_upload=args.allow_real_upload,
-                  engine=args.engine)
+                  engine=args.engine, single_test_only=args.single_test_only)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(store))
     print(f"GoogleUnlimited WebUI: http://127.0.0.1:{server.server_port}", flush=True)
     print("Upload initially OFF; monitoring initially OFF; independent state only.", flush=True)
