@@ -31,8 +31,10 @@ def group_for(source_root: str | Path, media_path: str | Path) -> str:
     Must never accept a path outside the registered source. The planning layer
     assumes input paths were collected by a no-follow-symlink scanner.
     """
-    root = Path(os.path.abspath(os.fspath(source_root)))
-    media = Path(os.path.abspath(os.fspath(media_path)))
+    # Resolve real filesystem links before the containment decision. This also
+    # rejects an in-tree symbolic link pointing to a directory outside source.
+    root = Path(os.path.abspath(os.fspath(source_root))).resolve(strict=False)
+    media = Path(os.path.abspath(os.fspath(media_path))).resolve(strict=False)
     try:
         parts = media.relative_to(root).parts
     except ValueError as exc:
